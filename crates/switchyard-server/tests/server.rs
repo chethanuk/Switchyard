@@ -430,9 +430,15 @@ async fn upstream_chat(
         .into_response();
     }
 
+    // JSON Object mode carries the custom schema in the judge prompt instead of
+    // `response_format`, so recognize it there too.
     let custom_target_schema = body
         .pointer("/response_format/json_schema/schema/properties/decision/properties/target")
-        .is_some();
+        .is_some()
+        || (body["response_format"]["type"] == "json_object"
+            && body["messages"][0]["content"]
+                .as_str()
+                .is_some_and(|prompt| prompt.contains("\"decision\"")));
     let requests_invalid_verdict = body["messages"].as_array().is_some_and(|messages| {
         messages.iter().any(|message| {
             message["content"]
@@ -458,7 +464,10 @@ async fn upstream_chat(
         })
     });
     let content = if model == "model/classifier" && custom_target_schema {
-        if requests_invalid_verdict {
+        if requests_schema_invalid_verdict {
+            // The selector would accept "fast"; only the schema's additionalProperties rejects it.
+            r#"{"decision":{"target":"fast"},"extra":1}"#.to_string()
+        } else if requests_invalid_verdict {
             r#"{"decision":{"target":"unknown"}}"#.to_string()
         } else {
             let group = requested_group.unwrap_or_else(|| "efficient".to_string());
@@ -3398,6 +3407,172 @@ selector = "/decision/target"
         judge_call["response_format"]["json_schema"]["schema"]["properties"]["decision"]["properties"]
             ["target"]["enum"],
         json!(["fast", "balanced", "reasoning", "premium"])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn custom_classifier_can_request_json_object_output() -> TestResult {
+    let upstream = MockUpstream::start().await?;
+    let state = load_test_config(&format!(
+        r#"
+schema_version = 1
+
+[llm_clients.upstream]
+format = "openai_chat"
+base_url = "{base_url}"
+
+[targets.classifier]
+id = "model/classifier"
+llm_client = "upstream"
+
+[targets.strong]
+id = "model/strong"
+llm_client = "upstream"
+
+[targets.weak]
+id = "model/weak"
+llm_client = "upstream"
+
+[routes.custom]
+id = "switchyard/custom"
+type = "llm_classifier"
+mode = "custom"
+response_format_type = "json_object"
+models = {{ judge = ["classifier"], fast = ["weak"], reasoning = ["strong"], any = ["weak", "strong"] }}
+default_target = "reasoning"
+prompt = "CUSTOM JSON OBJECT"
+response_schema = '''
+{{
+  "type": "object",
+  "properties": {{
+    "decision": {{
+      "type": "object",
+      "properties": {{
+        "target": {{"type": "string", "enum": ["fast", "reasoning"]}}
+      }},
+      "required": ["target"],
+      "additionalProperties": false
+    }}
+  }},
+  "required": ["decision"],
+  "additionalProperties": false
+}}
+'''
+
+[routes.custom.policy]
+type = "target_selector"
+selector = "/decision/target"
+"#,
+        base_url = upstream.base_url
+    ))?;
+    let app = build_switchyard_router(state);
+
+    // The provider only guarantees JSON here. The second verdict names a valid target, so the
+    // selector alone would pick `fast`; only local schema validation rejects it and falls
+    // back to `default_target`.
+    for (task, selected) in [
+        ("route to fast", "model/weak"),
+        ("return a schema-invalid verdict", "model/strong"),
+    ] {
+        upstream.calls.lock().await.clear();
+        let response = send(
+            &app,
+            "POST",
+            "/v1/chat/completions",
+            Some(json!({
+                "model": "switchyard/custom",
+                "messages": [{"role": "user", "content": task}]
+            })),
+        )
+        .await?;
+        assert_eq!(response.status, StatusCode::OK, "{task}");
+        assert_eq!(
+            response.headers["x-model-router-selected-model"], selected,
+            "{task}"
+        );
+
+        let calls = upstream.calls.lock().await;
+        let judge_call = calls
+            .iter()
+            .find(|call| call["model"] == "model/classifier")
+            .ok_or("custom classifier target was not called")?;
+        assert_eq!(
+            judge_call["response_format"],
+            json!({"type": "json_object"})
+        );
+        let prompt = judge_call["messages"][0]["content"]
+            .as_str()
+            .ok_or("custom classifier prompt was not text")?;
+        assert!(prompt.starts_with("CUSTOM JSON OBJECT"), "{prompt}");
+        assert!(prompt.contains("JSON Schema"), "{prompt}");
+        assert!(prompt.contains("\"decision\""), "{prompt}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn subagent_custom_classifier_can_request_json_object_output() -> TestResult {
+    let upstream = MockUpstream::start().await?;
+    let app = build_switchyard_router(load_test_config(&format!(
+        r#"
+schema_version = 1
+[llm_clients.upstream]
+format = "openai_chat"
+base_url = "{base_url}"
+[targets]
+classifier = {{ id = "model/classifier", llm_client = "upstream" }}
+strong = {{ id = "model/strong", llm_client = "upstream" }}
+weak = {{ id = "model/weak", llm_client = "upstream" }}
+[routes.agent]
+id = "agent"
+type = "passthrough"
+target = "weak"
+[routes.agent.subagents]
+type = "llm_classifier"
+mode = "custom"
+response_format_type = "json_object"
+models = {{ judge = ["classifier"], capable = ["strong"], efficient = ["weak"], any = ["strong", "weak"] }}
+default_target = "efficient"
+prompt = "classify the delegated task"
+response_schema = '''{{"type":"object","properties":{{"decision":{{"type":"object","properties":{{"target":{{"type":"string","enum":["capable","efficient"]}}}},"required":["target"],"additionalProperties":false}}}},"required":["decision"],"additionalProperties":false}}'''
+[routes.agent.subagents.policy]
+type = "target_selector"
+selector = "/decision/target"
+"#,
+        base_url = upstream.base_url
+    ))?);
+
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "agent",
+            "messages": [{"role": "user", "content": "route to capable"}]
+        })),
+        &[
+            ("x-claude-code-session-id", "root-session"),
+            ("x-claude-code-agent-id", "child-agent"),
+        ],
+    )
+    .await?;
+
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(
+        response.headers["x-model-router-selected-model"],
+        "model/strong"
+    );
+    let calls = upstream.calls.lock().await;
+    let judge_call = calls
+        .iter()
+        .find(|call| call["model"] == "model/classifier")
+        .ok_or("subagent classifier target was not called")?;
+    // The sub-agent path builds its own classifier config; this pins that the
+    // setting reaches the judge instead of silently staying on JSON Schema.
+    assert_eq!(
+        judge_call["response_format"],
+        json!({"type": "json_object"})
     );
     Ok(())
 }
@@ -6797,6 +6972,107 @@ bounded_efficient = false
             Some(&HeaderValue::from_str(served)?),
             "{configured}"
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn vgr_anthropic_pdfs_reach_responses_cloud_with_a_filename() -> TestResult {
+    let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let upstream = Router::new()
+        .route("/v1/chat/completions", post(|State(calls): State<Arc<Mutex<Vec<Value>>>>, Json(body): Json<Value>| async move {
+            calls.lock().await.push(body);
+            (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": "unsupported content[].type"}})))
+        }))
+        .route("/v1/responses", post(|State(calls): State<Arc<Mutex<Vec<Value>>>>, Json(body): Json<Value>| async move {
+            calls.lock().await.push(body.clone());
+            let file = &body["input"][0]["content"][1];
+            if file["filename"] != "document.pdf" {
+                return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": "PDF file_data requires a PDF filename"}}))).into_response();
+            }
+            assert_eq!(file["type"], "input_file");
+            assert_eq!(file["file_data"], "data:application/pdf;base64,JVBERi0xLjQK");
+            let response = responses_body("resp_pdf", "cloud", "$482.17");
+            if body["stream"] == true {
+                let mut created = response.clone();
+                created["status"] = json!("in_progress");
+                created["output"] = json!([]);
+                let events = [
+                    json!({"type": "response.created", "response": created}),
+                    json!({"type": "response.output_text.delta", "output_index": 0, "delta": "$482.17"}),
+                    json!({"type": "response.completed", "response": response}),
+                ];
+                return Sse::new(futures_util::stream::iter(events.into_iter().map(|event| {
+                    Ok::<Event, Infallible>(Event::default().event(event["type"].as_str().unwrap_or_default()).data(event.to_string()))
+                }))).into_response();
+            }
+            Json(response).into_response()
+        }))
+        .with_state(calls.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let base_url = format!("http://{}/v1", listener.local_addr()?);
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let upstream = MockUpstream {
+        base_url,
+        calls: calls.clone(),
+        task,
+    };
+    let base_url = &upstream.base_url;
+    for enabled in [false, true] {
+        for stream in [false, true] {
+            calls.lock().await.clear();
+            let app = build_switchyard_router(load_test_config(&format!(
+                r#"
+schema_version = 1
+[llm_clients.local]
+format = "openai_chat"
+base_url = "{base_url}"
+max_retries = 0
+[llm_clients.cloud]
+format = "openai_responses"
+base_url = "{base_url}"
+max_retries = 0
+[targets]
+efficient = {{ id = "efficient", llm_client = "local" }}
+capable = {{ id = "cloud", llm_client = "cloud" }}
+[routes.vgr]
+id = "switchyard/vgr"
+type = "vgr"
+efficient_target = "efficient"
+capable_target = "capable"
+mode = "evaluate"
+efficient_supports_attachments = {enabled}
+"#
+            ))?);
+            let response = send(&app, "POST", "/v1/messages", Some(json!({
+                "model": "switchyard/vgr", "max_tokens": 64, "stream": stream,
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "What is the total due?"},
+                    {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjQK"}}
+                ]}]
+            }))).await?;
+            assert_eq!(
+                response.status,
+                StatusCode::OK,
+                "enabled={enabled}, stream={stream}: {}",
+                response.text()?
+            );
+            assert!(response.text()?.contains("$482.17"));
+            let models: Vec<_> = calls
+                .lock()
+                .await
+                .iter()
+                .map(|call| call["model"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(
+                models,
+                if enabled {
+                    vec!["efficient", "cloud"]
+                } else {
+                    vec!["cloud"]
+                }
+            );
+        }
     }
     Ok(())
 }

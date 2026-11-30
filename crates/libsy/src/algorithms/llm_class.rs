@@ -557,7 +557,8 @@ impl CustomClassifierPolicy {
 pub struct CustomClassifierConfig {
     /// System prompt sent to the classifier judge.
     pub prompt: String,
-    /// Inner JSON Schema placed inside the provider's structured-output wrapper.
+    /// Inner JSON Schema for the verdict. Sent in the provider's structured-output wrapper in
+    /// JSON Schema mode, or appended to the prompt in JSON Object mode.
     pub response_schema: Value,
     /// Deterministic policy applied after the verdict passes schema validation.
     pub policy: CustomClassifierPolicy,
@@ -571,6 +572,8 @@ pub struct CustomClassifierConfig {
     pub max_output_tokens: u64,
     /// Whole-consultation bound on the judge call, in milliseconds. `None` is unbounded.
     pub judge_deadline_ms: Option<u64>,
+    /// Structured-output mode requested from the classifier judge.
+    pub response_format_type: ClassifierResponseFormat,
 }
 
 impl CustomClassifierConfig {
@@ -589,6 +592,7 @@ impl CustomClassifierConfig {
             recent_turn_window: None,
             max_output_tokens: DEFAULT_JUDGE_MAX_OUTPUT_TOKENS,
             judge_deadline_ms: None,
+            response_format_type: ClassifierResponseFormat::default(),
         }
     }
 
@@ -729,7 +733,7 @@ impl LlmTaskClassifier {
     /// settings are invalid.
     pub fn new(config: LlmClassifierConfig) -> Result<Self> {
         match config {
-            LlmClassifierConfig::Capability { config } => Self::build_capability(config),
+            LlmClassifierConfig::Capability { config } => Self::build_capability(config, false),
             LlmClassifierConfig::Escalation {
                 contract,
                 config,
@@ -747,7 +751,10 @@ impl LlmTaskClassifier {
         }
     }
 
-    fn build_capability(config: TaskClassifierConfig) -> Result<Self> {
+    pub(super) fn build_capability(
+        config: TaskClassifierConfig,
+        omit_inline_decision_instructions: bool,
+    ) -> Result<Self> {
         config.validate()?;
         let classify_trigger = config.classify_trigger;
         let message_hash_fallback = config.message_hash_fallback;
@@ -769,9 +776,12 @@ impl LlmTaskClassifier {
                 .with_error_recovery(config.fail_open)
                 .with_evidence(capability_evidence),
             ),
-            CapabilityJudgeConfig::Decision(judge) => {
-                Arc::new(DecisionClassifier::new(judge, input, config.fail_open)?)
-            }
+            CapabilityJudgeConfig::Decision(judge) => Arc::new(DecisionClassifier::new(
+                judge,
+                input,
+                config.fail_open,
+                omit_inline_decision_instructions,
+            )?),
         };
         Self::from_classifier(
             classifier,
@@ -814,8 +824,11 @@ impl LlmTaskClassifier {
         fail_open: bool,
     ) -> Result<Arc<dyn Classifier>> {
         config.validate()?;
-        let contract =
-            ClassifierContract::from_inner_schema(&config.prompt, config.response_schema.clone())?;
+        let contract = ClassifierContract::from_inner_schema(
+            &config.prompt,
+            config.response_schema.clone(),
+            config.response_format_type,
+        )?;
         let policy = match &config.policy {
             CustomClassifierPolicy::TargetSelector { selector } => {
                 CustomPolicyRuntime::TargetSelector(TargetSelectorPolicy::new(selector)?)
