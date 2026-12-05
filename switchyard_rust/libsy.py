@@ -79,7 +79,9 @@ if TYPE_CHECKING:
             session_affinity: bool = False,
             message_hash_fallback: bool = False,
             recent_turn_window: int | None = None,
+            judge_max_images: int | None = None,
             max_output_tokens: int = 4096,
+            response_format_type: Literal["json_schema", "json_object"] = "json_schema",
         ) -> None: ...
 
     @final
@@ -232,6 +234,7 @@ if TYPE_CHECKING:
             session_affinity: bool = False,
             message_hash_fallback: bool = False,
             recent_turn_window: int | None = None,
+            judge_max_images: int | None = None,
             max_output_tokens: int = 4096,
             judge_deadline_ms: int | None = None,
             prompt: str | None = None,

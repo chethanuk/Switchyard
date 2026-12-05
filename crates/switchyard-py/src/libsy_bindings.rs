@@ -80,7 +80,7 @@ fn header_map_from_python(headers: &HashMap<String, String>) -> PyResult<http::H
 }
 
 /// Attach normalized host metadata to a provider-neutral request.
-fn request_from_python(
+pub(crate) fn request_from_python(
     request: &Bound<'_, PyAny>,
     headers: Option<HashMap<String, String>>,
 ) -> PyResult<Request> {
@@ -241,8 +241,10 @@ impl PyCustomClassifierConfig {
         session_affinity=false,
         message_hash_fallback=false,
         recent_turn_window=None,
+        judge_max_images=None,
         max_output_tokens=4096,
-        judge_deadline_ms=None
+        judge_deadline_ms=None,
+        response_format_type="json_schema"
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -252,8 +254,10 @@ impl PyCustomClassifierConfig {
         session_affinity: bool,
         message_hash_fallback: bool,
         recent_turn_window: Option<usize>,
+        judge_max_images: Option<usize>,
         max_output_tokens: u64,
         judge_deadline_ms: Option<u64>,
+        response_format_type: &str,
     ) -> PyResult<Self> {
         // Convert the Python schema into serde JSON and pair it with the target-selector policy;
         // conversion failures propagate to Python through `PyResult`.
@@ -265,8 +269,10 @@ impl PyCustomClassifierConfig {
         inner.classify_trigger = classify_trigger(session_affinity);
         inner.message_hash_fallback = message_hash_fallback;
         inner.recent_turn_window = recent_turn_window;
+        inner.judge_max_images = judge_max_images;
         inner.max_output_tokens = max_output_tokens;
         inner.judge_deadline_ms = judge_deadline_ms;
+        inner.response_format_type = parse_response_format_type(response_format_type)?;
         Ok(Self { inner })
     }
 }
@@ -364,6 +370,7 @@ impl PyTaskClassifierConfig {
         session_affinity=false,
         message_hash_fallback=false,
         recent_turn_window=None,
+        judge_max_images=None,
         max_output_tokens=4096,
         judge_deadline_ms=None,
         prompt=None,
@@ -376,6 +383,7 @@ impl PyTaskClassifierConfig {
         session_affinity: bool,
         message_hash_fallback: bool,
         recent_turn_window: Option<usize>,
+        judge_max_images: Option<usize>,
         max_output_tokens: u64,
         judge_deadline_ms: Option<u64>,
         prompt: Option<String>,
@@ -395,6 +403,7 @@ impl PyTaskClassifierConfig {
                 classify_trigger: classify_trigger(session_affinity),
                 message_hash_fallback,
                 recent_turn_window,
+                judge_max_images,
             },
         })
     }
@@ -408,16 +417,17 @@ fn classifier_contract(
     if let Some(prompt) = prompt {
         contract = contract.with_prompt(prompt);
     }
-    let response_format_type = match response_format_type {
-        "json_schema" => ClassifierResponseFormat::JsonSchema,
-        "json_object" => ClassifierResponseFormat::JsonObject,
-        other => {
-            return Err(PyValueError::new_err(format!(
-                "response_format_type must be 'json_schema' or 'json_object', got {other:?}"
-            )));
-        }
-    };
-    Ok(contract.with_response_format_type(response_format_type))
+    Ok(contract.with_response_format_type(parse_response_format_type(response_format_type)?))
+}
+
+fn parse_response_format_type(response_format_type: &str) -> PyResult<ClassifierResponseFormat> {
+    match response_format_type {
+        "json_schema" => Ok(ClassifierResponseFormat::JsonSchema),
+        "json_object" => Ok(ClassifierResponseFormat::JsonObject),
+        other => Err(PyValueError::new_err(format!(
+            "response_format_type must be 'json_schema' or 'json_object', got {other:?}"
+        ))),
+    }
 }
 
 /// Judge target and policy used when stage-router signals are inconclusive.
@@ -813,7 +823,7 @@ impl PyOutcomeMetadata {
 
 /// The terminal routing selection, rewritten request, optional response, and metadata.
 #[pyclass(name = "RoutingOutcome", module = "switchyard.libsy", frozen)]
-struct PyRoutingOutcome {
+pub(crate) struct PyRoutingOutcome {
     selected_model_ids: Vec<String>,
     request: Py<PyAny>,
     fallback_request: Option<Py<PyAny>>,
@@ -1149,48 +1159,50 @@ fn step_to_python(step: RustStep) -> PyResult<PyStep> {
                 call: Py::new(py, PyModelCall::new(py, *call)?)?,
             })
         }),
-        RustStep::Done(outcome) => {
-            let RoutingOutcome {
-                selected_model_ids,
-                request,
-                fallback_request,
-                candidate_requests,
-                response,
-                metadata,
-                state: _,
-            } = *outcome;
-            Python::attach(|py| {
-                Ok(PyStep::Done {
-                    outcome: Py::new(
-                        py,
-                        PyRoutingOutcome {
-                            metadata: metadata
-                                .map(|inner| Py::new(py, PyOutcomeMetadata { inner }))
-                                .transpose()?,
-                            selected_model_ids: selected_model_ids
-                                .iter()
-                                .map(ToString::to_string)
-                                .collect(),
-                            request: to_python(py, &request.llm_request)?,
-                            candidate_requests: to_python(
-                                py,
-                                &candidate_requests
-                                    .into_iter()
-                                    .map(|(id, request)| (id.to_string(), request.llm_request))
-                                    .collect::<std::collections::HashMap<_, _>>(),
-                            )?,
-                            fallback_request: fallback_request
-                                .map(|request| to_python(py, &request.llm_request))
-                                .transpose()?,
-                            response: response
-                                .map(|response| response_to_python(py, response.llm_response))
-                                .transpose()?,
-                        },
-                    )?,
-                })
+        RustStep::Done(outcome) => Python::attach(|py| {
+            Ok(PyStep::Done {
+                outcome: outcome_to_python(py, *outcome)?,
             })
-        }
+        }),
     }
+}
+
+pub(crate) fn outcome_to_python(
+    py: Python<'_>,
+    outcome: RoutingOutcome,
+) -> PyResult<Py<PyRoutingOutcome>> {
+    let RoutingOutcome {
+        selected_model_ids,
+        request,
+        fallback_request,
+        candidate_requests,
+        response,
+        metadata,
+        state: _,
+    } = outcome;
+    Py::new(
+        py,
+        PyRoutingOutcome {
+            metadata: metadata
+                .map(|inner| Py::new(py, PyOutcomeMetadata { inner }))
+                .transpose()?,
+            selected_model_ids: selected_model_ids.iter().map(ToString::to_string).collect(),
+            request: to_python(py, &request.llm_request)?,
+            candidate_requests: to_python(
+                py,
+                &candidate_requests
+                    .into_iter()
+                    .map(|(id, request)| (id.to_string(), request.llm_request))
+                    .collect::<std::collections::HashMap<_, _>>(),
+            )?,
+            fallback_request: fallback_request
+                .map(|request| to_python(py, &request.llm_request))
+                .transpose()?,
+            response: response
+                .map(|response| response_to_python(py, response.llm_response))
+                .transpose()?,
+        },
+    )
 }
 
 /// Construct the no-op reference algorithm.
